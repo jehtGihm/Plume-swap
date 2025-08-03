@@ -56,22 +56,22 @@ func main() {
 	apiKey := os.Getenv("ENSO_API_KEY")
 	plumeNativeAddress := os.Getenv("PLUME_NATIVE_ADDRESS")
 	pusdAddress := os.Getenv("PUSD_ADDRESS")
-
-	// >> NEW: Load the new strategy variables from .env
 	sellPlumeAboveStr := os.Getenv("SELL_PLUME_ABOVE")
 	buyPlumeBelowStr := os.Getenv("BUY_PLUME_BELOW")
 	plumeSwapAmountStr := os.Getenv("PLUME_SWAP_AMOUNT")
 	pusdSwapAmountStr := os.Getenv("PUSD_TO_PLUME_SWAP_AMOUNT")
+	maxFeeStr := os.Getenv("MAX_NETWORK_FEE_PLUME")
 
 	sellPlumeAboveWei := toWei(sellPlumeAboveStr, 18)
 	buyPlumeBelowWei := toWei(buyPlumeBelowStr, 18)
 	plumeSwapAmountWei := toWei(plumeSwapAmountStr, 18)
 	pusdSwapAmountWei := toWei(pusdSwapAmountStr, 6)
+	maxFeeWei := toWei(maxFeeStr, 18)
 
 	// 2. CONNECT AND SETUP
 	client, err := ethclient.Dial(rpcURL)
 	if err != nil {
-		log.Fatalf("Failed to connect to Plume RPC: %v", err)
+		log.Fatalf("Failed to connect: %v", err)
 	}
 	privateKey, err := crypto.HexToECDSA(privateKeyHex)
 	if err != nil {
@@ -85,8 +85,8 @@ func main() {
 	log.Printf("🤖 Bot wallet address: %s | Chain ID: %s", walletAddress.Hex(), chainID)
 
 	// 3. TRADING LOOP
-	log.Println("🚀 Continuous swap bot started. Waiting for next cycle...")
-	ticker := time.NewTicker(2 * time.Minute)
+	log.Println("🚀 EIP-1559 bot started. Waiting for next cycle...")
+	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
 
 	for range ticker.C {
@@ -99,35 +99,14 @@ func main() {
 		}
 		log.Printf("Balances | PLUME: %s | pUSD: %s", formatAsDecimal(plumeBalance, 18), formatAsDecimal(pusdBalance, 6))
 
-		// >> NEW: Simplified logic without a neutral zone
 		if plumeBalance.Cmp(sellPlumeAboveWei) > 0 {
-			// SWAP PLUME -> pUSD
-			log.Printf("PLUME balance is above %s. Swapping %s PLUME for pUSD...", sellPlumeAboveStr, plumeSwapAmountStr)
-			txRoute, err := getSwapRoute(apiKey, walletAddress.Hex(), plumeNativeAddress, pusdAddress, plumeSwapAmountWei.String(), "50")
-			if err != nil {
-				log.Printf("Error getting PLUME->pUSD route: %v", err)
-				continue
-			}
-			executeSwap(client, privateKey, chainID, txRoute)
-
+			log.Printf("PLUME balance is above %s. Checking fee to swap %s PLUME...", sellPlumeAboveStr, plumeSwapAmountStr)
+			handleSwap(client, privateKey, chainID, apiKey, walletAddress, plumeNativeAddress, pusdAddress, plumeSwapAmountWei, maxFeeWei)
 		} else if plumeBalance.Cmp(buyPlumeBelowWei) < 0 && pusdBalance.Cmp(pusdSwapAmountWei) >= 0 {
-			// SWAP pUSD -> PLUME
-			log.Printf("PLUME balance is below %s. Swapping %s pUSD for PLUME...", buyPlumeBelowStr, pusdSwapAmountStr)
-			txRoute, err := getSwapRoute(apiKey, walletAddress.Hex(), pusdAddress, plumeNativeAddress, pusdSwapAmountWei.String(), "50")
-			if err != nil {
-				log.Printf("Error getting pUSD->PLUME route: %v", err)
-				continue
-			}
-
-			err = checkAndApproveErc20(client, privateKey, chainID, common.HexToAddress(pusdAddress), common.HexToAddress(txRoute.To), pusdSwapAmountWei)
-			if err != nil {
-				log.Printf("Error in approval check: %v", err)
-				continue
-			}
-
-			executeSwap(client, privateKey, chainID, txRoute)
+			log.Printf("PLUME balance is below %s. Checking fee to swap %s pUSD...", buyPlumeBelowStr, pusdSwapAmountStr)
+			handleSwap(client, privateKey, chainID, apiKey, walletAddress, pusdAddress, plumeNativeAddress, pusdSwapAmountWei, maxFeeWei)
 		} else {
-			log.Println("Balance is exactly at the threshold. No action taken.")
+			log.Println("Balances are within desired range. No action taken.")
 		}
 	}
 }
@@ -136,7 +115,175 @@ func main() {
 // ## HELPER FUNCTIONS (UPGRADED)
 // #############################################################################
 
-// getSwapRoute now includes a retry mechanism
+func handleSwap(client *ethclient.Client, pk *ecdsa.PrivateKey, chainID *big.Int, apiKey string, walletAddress common.Address, tokenIn, tokenOut string, amountIn, maxFeeWei *big.Int) {
+	txRoute, err := getSwapRoute(apiKey, walletAddress.Hex(), tokenIn, tokenOut, amountIn.String(), "50")
+	if err != nil {
+		log.Printf("Error getting route: %v", err)
+		return
+	}
+
+	estimatedFee, err := estimateTransactionFee(client, walletAddress, txRoute)
+	if err != nil {
+		log.Printf("Could not estimate fee: %v", err)
+		return
+	}
+	log.Printf("Estimated network fee: %s PLUME", formatAsDecimal(estimatedFee, 18))
+
+	if estimatedFee.Cmp(maxFeeWei) > 0 {
+		log.Printf("Fee is too high (%s PLUME). Skipping swap.", formatAsDecimal(estimatedFee, 18))
+		return
+	}
+
+	isNativeOut := tokenOut == os.Getenv("PLUME_NATIVE_ADDRESS")
+	if !isNativeOut { // If we are swapping an ERC20 token out
+		err = checkAndApproveErc20(client, pk, chainID, common.HexToAddress(tokenIn), common.HexToAddress(txRoute.To), amountIn)
+		if err != nil {
+			log.Printf("Error in approval check: %v", err)
+			return
+		}
+	}
+
+	executeSwap(client, pk, chainID, txRoute)
+}
+
+func estimateTransactionFee(client *ethclient.Client, from common.Address, tx *EnsoTransaction) (*big.Int, error) {
+	toAddress := common.HexToAddress(tx.To)
+	data := common.FromHex(tx.Data)
+	value := new(big.Int)
+	value.SetString(tx.Value, 10)
+
+	// >> EIP-1559 Fee Estimation
+	gasTipCap, err := client.SuggestGasTipCap(context.Background())
+	if err != nil {
+		return nil, err
+	}
+
+	latestBlock, err := client.HeaderByNumber(context.Background(), nil)
+	if err != nil {
+		return nil, err
+	}
+	baseFee := latestBlock.BaseFee
+	gasFeeCap := new(big.Int).Add(gasTipCap, baseFee)
+
+	msg := ethereum.CallMsg{From: from, To: &toAddress, GasTipCap: gasTipCap, GasFeeCap: gasFeeCap, Value: value, Data: data}
+	gasLimit, err := client.EstimateGas(context.Background(), msg)
+	if err != nil {
+		return nil, err
+	}
+
+	gasLimit = gasLimit * 120 / 100 // 20% buffer
+
+	// The estimated fee is the gas limit multiplied by the total possible fee per gas (base + tip)
+	fee := new(big.Int).Mul(gasFeeCap, new(big.Int).SetUint64(gasLimit))
+	return fee, nil
+}
+
+func executeSwap(client *ethclient.Client, pk *ecdsa.PrivateKey, chainID *big.Int, tx *EnsoTransaction) {
+	fromAddress := crypto.PubkeyToAddress(pk.PublicKey)
+	nonce, err := client.PendingNonceAt(context.Background(), fromAddress)
+	if err != nil {
+		log.Printf("Nonce err: %v", err)
+		return
+	}
+
+	// >> EIP-1559 UPGRADE
+	gasTipCap, err := client.SuggestGasTipCap(context.Background())
+	if err != nil {
+		log.Printf("Gas tip err: %v", err)
+		return
+	}
+
+	latestBlock, err := client.HeaderByNumber(context.Background(), nil)
+	if err != nil {
+		log.Printf("Header err: %v", err)
+		return
+	}
+	baseFee := latestBlock.BaseFee
+	gasFeeCap := new(big.Int).Add(gasTipCap, baseFee)
+
+	toAddress := common.HexToAddress(tx.To)
+	data := common.FromHex(tx.Data)
+	value := new(big.Int)
+	value.SetString(tx.Value, 10)
+
+	msg := ethereum.CallMsg{From: fromAddress, To: &toAddress, GasTipCap: gasTipCap, GasFeeCap: gasFeeCap, Value: value, Data: data}
+	gasLimit, err := client.EstimateGas(context.Background(), msg)
+	if err != nil {
+		log.Printf("Gas estimation err: %v. Using default.", err)
+		gasLimit = 1000000
+	}
+	gasLimit = gasLimit * 120 / 100
+
+	// >> EIP-1559 UPGRADE: Create a DynamicFeeTx
+	txData := &types.DynamicFeeTx{
+		ChainID:   chainID,
+		Nonce:     nonce,
+		GasTipCap: gasTipCap,
+		GasFeeCap: gasFeeCap,
+		Gas:       gasLimit,
+		To:        &toAddress,
+		Value:     value,
+		Data:      data,
+	}
+
+	signedTx, err := types.SignTx(types.NewTx(txData), types.NewEIP155Signer(chainID), pk)
+	if err != nil {
+		log.Printf("Sign err: %v", err)
+		return
+	}
+	err = client.SendTransaction(context.Background(), signedTx)
+	if err != nil {
+		log.Printf("Send err: %v", err)
+		return
+	}
+	log.Printf("✅ Swap transaction sent! Hash: %s", signedTx.Hash().Hex())
+}
+
+func checkAndApproveErc20(client *ethclient.Client, pk *ecdsa.PrivateKey, chainID *big.Int, token, spender common.Address, amount *big.Int) error {
+	parsedABI, _ := abi.JSON(strings.NewReader(erc20ABI))
+	fromAddress := crypto.PubkeyToAddress(pk.PublicKey)
+	allowanceData, _ := parsedABI.Pack("allowance", fromAddress, spender)
+	res, err := client.CallContract(context.Background(), ethereum.CallMsg{To: &token, Data: allowanceData}, nil)
+	if err != nil {
+		return fmt.Errorf("failed to check allowance: %w", err)
+	}
+	allowance := new(big.Int).SetBytes(res)
+	if allowance.Cmp(amount) >= 0 {
+		return nil
+	}
+
+	log.Printf("Token allowance is too low. Sending approval transaction...")
+	maxAmount := new(big.Int)
+	maxAmount.SetString("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", 16)
+	approveData, _ := parsedABI.Pack("approve", spender, maxAmount)
+
+	// >> EIP-1559 UPGRADE for approval transaction
+	nonce, _ := client.PendingNonceAt(context.Background(), fromAddress)
+	gasTipCap, _ := client.SuggestGasTipCap(context.Background())
+	latestBlock, _ := client.HeaderByNumber(context.Background(), nil)
+	baseFee := latestBlock.BaseFee
+	gasFeeCap := new(big.Int).Add(gasTipCap, baseFee)
+	msg := ethereum.CallMsg{From: fromAddress, To: &token, Data: approveData}
+	gasLimit, err := client.EstimateGas(context.Background(), msg)
+	if err != nil {
+		return fmt.Errorf("failed to estimate gas for approval: %w", err)
+	}
+
+	txData := &types.DynamicFeeTx{ChainID: chainID, Nonce: nonce, GasTipCap: gasTipCap, GasFeeCap: gasFeeCap, Gas: gasLimit * 120 / 100, To: &token, Data: approveData}
+	signedTx, err := types.SignTx(types.NewTx(txData), types.NewEIP155Signer(chainID), pk)
+	if err != nil {
+		return fmt.Errorf("failed to sign approval: %w", err)
+	}
+	err = client.SendTransaction(context.Background(), signedTx)
+	if err != nil {
+		return fmt.Errorf("failed to send approval: %w", err)
+	}
+	log.Printf("Sent approval transaction: %s. Waiting for it to be mined...", signedTx.Hash().Hex())
+	time.Sleep(30 * time.Second)
+	return nil
+}
+
+// Other helpers (getSwapRoute, balances, etc.) remain largely the same
 func getSwapRoute(apiKey, fromAddress, tokenIn, tokenOut, amountIn, slippage string) (*EnsoTransaction, error) {
 	var lastErr error
 	for attempt := 1; attempt <= maxRetries; attempt++ {
@@ -150,7 +297,6 @@ func getSwapRoute(apiKey, fromAddress, tokenIn, tokenOut, amountIn, slippage str
 	}
 	return nil, fmt.Errorf("failed to get swap route after %d attempts: %w", maxRetries, lastErr)
 }
-
 func tryGetSwapRoute(apiKey, fromAddress, tokenIn, tokenOut, amountIn, slippage string) (*EnsoTransaction, error) {
 	apiURL := "https://api.enso.finance/api/v1/shortcuts/route"
 	reqBody := EnsoRouteRequest{FromAddress: fromAddress, Receiver: fromAddress, ChainId: 98866, AmountIn: amountIn, Slippage: slippage, TokenIn: tokenIn, TokenOut: tokenOut}
@@ -179,102 +325,6 @@ func tryGetSwapRoute(apiKey, fromAddress, tokenIn, tokenOut, amountIn, slippage 
 	}
 	return &r.Tx, nil
 }
-
-// executeSwap now includes dynamic gas estimation
-func executeSwap(client *ethclient.Client, pk *ecdsa.PrivateKey, chainID *big.Int, tx *EnsoTransaction) {
-	fromAddress := crypto.PubkeyToAddress(pk.PublicKey)
-	nonce, err := client.PendingNonceAt(context.Background(), fromAddress)
-	if err != nil {
-		log.Printf("Nonce err: %v", err)
-		return
-	}
-	gasPrice, err := client.SuggestGasPrice(context.Background())
-	if err != nil {
-		log.Printf("Gas price err: %v", err)
-		return
-	}
-
-	toAddress := common.HexToAddress(tx.To)
-	data := common.FromHex(tx.Data)
-	value := new(big.Int)
-	value.SetString(tx.Value, 10)
-
-	// >> DYNAMIC GAS ESTIMATION
-	msg := ethereum.CallMsg{From: fromAddress, To: &toAddress, GasPrice: gasPrice, Value: value, Data: data}
-	gasLimit, err := client.EstimateGas(context.Background(), msg)
-	if err != nil {
-		log.Printf("Gas estimation err: %v. Using default.", err)
-		gasLimit = 1000000
-	}
-	gasLimit = gasLimit * 120 / 100 // Add 20% buffer
-
-	txData := &types.LegacyTx{Nonce: nonce, GasPrice: gasPrice, Gas: gasLimit, To: &toAddress, Value: value, Data: data}
-	signedTx, err := types.SignTx(types.NewTx(txData), types.NewEIP155Signer(chainID), pk)
-	if err != nil {
-		log.Printf("Sign err: %v", err)
-		return
-	}
-	err = client.SendTransaction(context.Background(), signedTx)
-	if err != nil {
-		log.Printf("Send err: %v", err)
-		return
-	}
-	log.Printf("✅ Swap transaction sent! Hash: %s", signedTx.Hash().Hex())
-}
-
-// checkAndApproveErc20 handles token approvals
-func checkAndApproveErc20(client *ethclient.Client, pk *ecdsa.PrivateKey, chainID *big.Int, token, spender common.Address, amount *big.Int) error {
-	parsedABI, _ := abi.JSON(strings.NewReader(erc20ABI))
-	fromAddress := crypto.PubkeyToAddress(pk.PublicKey)
-
-	// Check current allowance
-	allowanceData, _ := parsedABI.Pack("allowance", fromAddress, spender)
-	res, err := client.CallContract(context.Background(), ethereum.CallMsg{To: &token, Data: allowanceData}, nil)
-	if err != nil {
-		return fmt.Errorf("failed to check allowance: %w", err)
-	}
-	allowance := new(big.Int).SetBytes(res)
-
-	if allowance.Cmp(amount) >= 0 {
-		log.Printf("Sufficient pUSD allowance already exists for router.")
-		return nil
-	}
-
-	log.Printf("pUSD allowance is too low. Sending approval transaction for maximum amount...")
-
-	// Approve for max amount to avoid future approvals
-	maxAmount := new(big.Int)
-	maxAmount.SetString("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", 16)
-	approveData, _ := parsedABI.Pack("approve", spender, maxAmount)
-
-	// Send the approval transaction (similar logic to executeSwap)
-	nonce, _ := client.PendingNonceAt(context.Background(), fromAddress)
-	gasPrice, _ := client.SuggestGasPrice(context.Background())
-	msg := ethereum.CallMsg{From: fromAddress, To: &token, Data: approveData}
-	gasLimit, err := client.EstimateGas(context.Background(), msg)
-	if err != nil {
-		return fmt.Errorf("failed to estimate gas for approval: %w", err)
-	}
-
-	txData := &types.LegacyTx{Nonce: nonce, GasPrice: gasPrice, Gas: gasLimit * 120 / 100, To: &token, Data: approveData}
-	signedTx, err := types.SignTx(types.NewTx(txData), types.NewEIP155Signer(chainID), pk)
-	if err != nil {
-		return fmt.Errorf("failed to sign approval: %w", err)
-	}
-	err = client.SendTransaction(context.Background(), signedTx)
-	if err != nil {
-		return fmt.Errorf("failed to send approval: %w", err)
-	}
-
-	log.Printf("Sent approval transaction: %s. Waiting for it to be mined...", signedTx.Hash().Hex())
-	// In a true production system, you would wait for the receipt here. For this bot, we'll proceed
-	// and assume it will be mined before the next cycle or the subsequent swap.
-	time.Sleep(30 * time.Second) // Wait 30s for the approval to likely confirm
-
-	return nil
-}
-
-// Balance and formatting helpers
 func getNativeBalance(c *ethclient.Client, a common.Address) (*big.Int, error) {
 	return c.BalanceAt(context.Background(), a, nil)
 }
@@ -288,22 +338,14 @@ func getErc20Balance(c *ethclient.Client, t, w common.Address) (*big.Int, error)
 	b := new(big.Int).SetBytes(r)
 	return b, nil
 }
-
-// toWei converts a string amount (e.g., "2.5") to a big.Int in wei
 func toWei(amount string, decimals int) *big.Int {
-	// Create a new big.Float from the string amount
 	fAmount, _ := new(big.Float).SetString(amount)
-
-	// >> FIX: Check if the conversion was successful. If not, fAmount will be nil.
 	if fAmount == nil {
 		log.Printf("Warning: could not parse value '%s' from .env file. Defaulting to 0.", amount)
 		return big.NewInt(0)
 	}
-
-	// Proceed with the rest of the conversion
 	iMultiplier := new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(decimals)), nil)
 	fMultiplier := new(big.Float).SetInt(iMultiplier)
-
 	result := new(big.Float).Mul(fAmount, fMultiplier)
 	iResult, _ := result.Int(nil)
 	return iResult
